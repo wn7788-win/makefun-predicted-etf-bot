@@ -34,14 +34,22 @@ function apiKey() {
 }
 
 async function api(path, init = {}) {
-  const res = await fetch(BASE + path, {
-    ...init,
-    headers: { accept: 'application/json', 'content-type': 'application/json', authorization: `Bearer ${apiKey()}`, ...(init.headers || {}) },
-  });
-  const text = await res.text();
-  let body; try { body = JSON.parse(text); } catch { body = { raw: text }; }
-  if (!res.ok) throw new Error(`HTTP ${res.status} ${path}: ${text.slice(0, 300)}`);
-  return body;
+  // Retry reads on transient 429/5xx; never auto-retry an order POST, so a
+  // flaky response cannot turn into a duplicate race order.
+  const attempts = (init.method ?? 'GET') === 'GET' ? 3 : 1;
+  for (let attempt = 1; ; attempt++) {
+    const res = await fetch(BASE + path, {
+      ...init,
+      headers: { accept: 'application/json', 'content-type': 'application/json', authorization: `Bearer ${apiKey()}`, ...(init.headers || {}) },
+    });
+    const text = await res.text();
+    let body; try { body = JSON.parse(text); } catch { body = { raw: text }; }
+    if (res.ok) return body;
+    if (attempt >= attempts || (res.status !== 429 && res.status < 500)) {
+      throw new Error(`HTTP ${res.status} ${path}: ${text.slice(0, 300)}`);
+    }
+    await new Promise((r) => setTimeout(r, attempt * 2000));
+  }
 }
 
 // Current date/time in America/New_York as {date: 'YYYY-MM-DD', minutes: since midnight}.
@@ -103,7 +111,10 @@ async function main() {
   const et = etNow();
   console.log(`ET now ${et.date} ${String(Math.floor(et.minutes / 60)).padStart(2, '0')}:${String(et.minutes % 60).padStart(2, '0')} dry=${DRY_RUN}`);
   const account = await api('/v1/account');
-  const equity = Number(account.equity ?? account.cash ?? 0);
+  // Equity must include open positions: after buying, cash alone drops by the
+  // basket size and would falsely trip the de-risk floor the next session.
+  const eqDomain = (account.domains ?? []).find((d) => d.domain === 'equities_options');
+  const equity = Number(account.equity ?? eqDomain?.domain_equity ?? account.cash ?? 0);
   const posList = await api('/v1/positions');
   const positions = new Map((posList.items ?? posList.positions ?? []).map((p) => [String(p.symbol), p]));
   console.log(`equity=${equity} positions=${[...positions.keys()].join(',') || 'none'}`);
